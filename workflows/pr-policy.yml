@@ -1,0 +1,135 @@
+# Reusable workflow: pull-request rules for every CSN repository (.NET, React or anything else).
+#
+# Caller (.github/workflows/pr-policy.yml in each repo). The `edited` type matters: it re-runs the
+# checks when the PR title or description changes, e.g. after a reviewer ticks the checklist.
+#
+#   on:
+#     pull_request:
+#       types: [opened, edited, synchronize, reopened]
+#   permissions:
+#     contents: read
+#     pull-requests: read
+#   jobs:
+#     pr:
+#       uses: <owner>/CodeAnalyzer/.github/workflows/pr-policy.yml@v1
+#
+# Required status checks to add in the branch ruleset: "pr / PR policy" and "pr / Checklist".
+#
+# Promotion PRs between long-lived branches (e.g. dev -> uat) skip the branch-name, title, size and
+# checklist rules; the feature PRs that brought the changes into `dev` were already checked.
+name: CSN PR policy
+
+on:
+  workflow_call:
+    inputs:
+      ticket-pattern:
+        description: Extended regex the PR title and every commit message must contain
+        type: string
+        default: 'EA-[0-9]+'
+      branch-pattern:
+        description: Extended regex for feature/hotfix branch names (EA-1001, h_prod_EA-1100)
+        type: string
+        default: '^(EA-[0-9]+|h_[a-z]+_EA-[0-9]+)$'
+      environment-branches:
+        description: Extended regex for long-lived branches whose promotion PRs are exempt
+        type: string
+        default: '^(dev|develop|uat|qa|staging|main|master)$'
+      max-files:
+        description: Maximum number of changed files in one pull request
+        type: number
+        default: 10
+      require-checklist:
+        description: Fail until every checklist box in the PR description is ticked (or marked N/A)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  policy:
+    name: PR policy
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Branch name, ticket ids and PR size
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.head_ref }}
+          TITLE: ${{ github.event.pull_request.title }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          TICKET: ${{ inputs.ticket-pattern }}
+          BRANCH_PATTERN: ${{ inputs.branch-pattern }}
+          ENV_BRANCHES: ${{ inputs.environment-branches }}
+          MAX_FILES: ${{ inputs.max-files }}
+        run: |
+          fail=0
+          error() { echo "::error::$1"; echo "- ❌ $1" >> "$GITHUB_STEP_SUMMARY"; fail=1; }
+
+          if [[ "$BRANCH" =~ $ENV_BRANCHES ]]; then
+            echo "Promotion PR from '$BRANCH': branch name, title and size rules do not apply."
+          else
+            [[ "$BRANCH" =~ $BRANCH_PATTERN ]] \
+              || error "Branch '$BRANCH' must be named like EA-1001 (feature) or h_prod_EA-1100 (hotfix)."
+            grep -qE "$TICKET" <<< "$TITLE" \
+              || error "PR title must start with the ticket id, e.g. 'EA-1001 Add order export'."
+            (( CHANGED_FILES <= MAX_FILES )) \
+              || error "This PR changes $CHANGED_FILES files; the limit is $MAX_FILES. Split it into smaller PRs."
+          fi
+
+          # Every authored commit needs the ticket id (merge commits are skipped).
+          # Captured first, so an API failure fails the step instead of looking like "no commits".
+          commits=$(gh api "repos/$REPO/pulls/$PR/commits" --paginate \
+                      --jq '.[] | select(.parents | length == 1) | [.sha, (.commit.message | split("\n")[0])] | @tsv')
+          while IFS=$'\t' read -r sha subject; do
+            [[ -z "$sha" ]] && continue
+            grep -qE "$TICKET" <<< "$subject" \
+              || error "Commit ${sha:0:7} has no ticket id: '$subject'."
+          done <<< "$commits"
+
+          (( fail == 0 )) && echo "✅ Branch, title, size and commit messages follow the CSN policy." >> "$GITHUB_STEP_SUMMARY"
+          exit $fail
+
+  checklist:
+    name: Checklist
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every checklist item ticked or marked N/A
+        shell: bash
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+          BRANCH: ${{ github.head_ref }}
+          ENV_BRANCHES: ${{ inputs.environment-branches }}
+          REQUIRED: ${{ inputs.require-checklist }}
+        run: |
+          if [[ "$REQUIRED" != "true" ]]; then echo "Checklist not required for this repository."; exit 0; fi
+          if [[ "$BRANCH" =~ $ENV_BRANCHES ]]; then echo "Promotion PR from '$BRANCH': checklist not required."; exit 0; fi
+
+          body="${BODY//$'\r'/}"
+          ticked=$(grep -cE '^[[:space:]]*[-*] \[[xX]\]' <<< "$body" || true)
+          # Unticked boxes, except those the author marked "N/A" (not applicable to this change).
+          open=$(grep -E '^[[:space:]]*[-*] \[ \]' <<< "$body" | grep -viF 'N/A' || true)
+
+          if [[ "$ticked" == "0" && -z "$open" ]]; then
+            echo "::error::No checklist in the PR description. Restore the CSN PR template and complete it."
+            echo "- ❌ No checklist in the PR description." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if [[ -n "$open" ]]; then
+            echo "### ❌ Checklist incomplete" >> "$GITHUB_STEP_SUMMARY"
+            echo "Tick each item in the PR description, or add **N/A** to items that don't apply. This check re-runs on save." >> "$GITHUB_STEP_SUMMARY"
+            while IFS= read -r line; do
+              item=$(sed -E 's/^[[:space:]]*[-*] \[ \][[:space:]]*//' <<< "$line")
+              echo "::error::Not ticked: $item"
+              echo "- [ ] $item" >> "$GITHUB_STEP_SUMMARY"
+            done <<< "$open"
+            exit 1
+          fi
+
+          echo "✅ All $ticked checklist items are ticked." | tee -a "$GITHUB_STEP_SUMMARY"
